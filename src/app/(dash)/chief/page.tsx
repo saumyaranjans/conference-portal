@@ -18,7 +18,6 @@ import {
   EmptyState,
   PageHeader,
   Section,
-  StatCard,
   formatDate,
 } from "@/components/ui/Primitives";
 import { isAuthorOf } from "@/lib/coi";
@@ -44,13 +43,13 @@ export default async function ChiefDashboard() {
     { data: tracks },
     { data: staff },
     { data: confStats },
-    { data: paidRows },
+    { data: registrationAuthors },
     { data: overdueRows },
     { rate: usdInr },
   ] = await Promise.all([
     supabase
       .from("submissions")
-      .select("*, tracks(name, code), submission_authors(full_name, email, affiliation), author:profiles!submissions_author_id_fkey(full_name, email, affiliation)")
+      .select("*, tracks(name, code), submission_authors(full_name, email, affiliation, participant_category, registration_fee_paid, registration_fee_tier), author:profiles!submissions_author_id_fkey(full_name, email, affiliation)")
       .neq("status", "draft")
       .order("updated_at", { ascending: false }),
     supabase
@@ -65,8 +64,7 @@ export default async function ChiefDashboard() {
     supabase.from("conference_stats").select("*"),
     admin
       .from("submission_authors")
-      .select("email, participant_category, registration_fee_tier, registration_fee_paid")
-      .eq("registration_fee_paid", true),
+      .select("email, participant_category, registration_fee_tier, registration_fee_paid"),
     supabase
       .from("assignments")
       .select("submission_id, due_date, status")
@@ -77,6 +75,15 @@ export default async function ChiefDashboard() {
   ]);
 
   const submissions = (subs ?? []) as (Submission & { tracks: any })[];
+  const authorsOnSubmittedPapers = new Set<string>();
+  for (const submission of submissions) {
+    for (const author of (((submission as any).submission_authors ?? []) as any[])) {
+      const email = (author.email ?? "").trim().toLowerCase();
+      if (email) authorsOnSubmittedPapers.add(email);
+    }
+    const leadEmail = ((submission as any).author?.email ?? "").trim().toLowerCase();
+    if (leadEmail) authorsOnSubmittedPapers.add(leadEmail);
+  }
 
   // Registration collections from the Author Management "Participation desk":
   // each person marked fee-paid contributes the fee for the tier collected
@@ -84,30 +91,38 @@ export default async function ChiefDashboard() {
   // discount. Counted ONCE per person (they pay once, even across papers). Tax
   // is 18% on top; total is fees + tax.
 
-  const paidPerPerson = new Map<
+  const authorByEmail = new Map<
     string,
-    { email: string; category: string | null; tier: "early" | "regular" | null }
+    { email: string; category: string | null; tier: "early" | "regular" | null; paid: boolean }
   >();
-  for (const r of (paidRows ?? []) as any[]) {
+  for (const r of (registrationAuthors ?? []) as any[]) {
     const key = (r.email ?? "").trim().toLowerCase();
-    if (!key || paidPerPerson.has(key)) continue;
-    paidPerPerson.set(key, {
+    if (!key) continue;
+    const previous = authorByEmail.get(key);
+    if (previous) {
+      previous.paid ||= Boolean(r.registration_fee_paid);
+      if (!previous.category && r.participant_category) previous.category = r.participant_category;
+      if (!previous.tier && r.registration_fee_tier) previous.tier = r.registration_fee_tier;
+      continue;
+    }
+    authorByEmail.set(key, {
       email: (r.email ?? "").trim(),
       category: r.participant_category ?? null,
       tier: (r.registration_fee_tier as "early" | "regular" | null) ?? null,
+      paid: Boolean(r.registration_fee_paid),
     });
   }
 
-  const paidEmails = [...paidPerPerson.values()].map((v) => v.email);
+  const authorEmails = [...authorByEmail.values()].map((v) => v.email);
 
   // WAVE 2 — the only queries that depend on wave-1 results: the member lookup
-  // (needs the paid emails) and the review stats (needs the submission ids).
+  // (needs the author emails) and the review stats (needs the submission ids).
   const [{ data: profs }, { data: statsRows }] = await Promise.all([
-    paidEmails.length
+    authorEmails.length
       ? admin
           .from("profiles")
           .select("email, glogift_member, country")
-          .in("email", paidEmails)
+          .in("email", authorEmails)
       : Promise.resolve({ data: [] as any[] }),
     submissions.length
       ? supabase
@@ -127,25 +142,36 @@ export default async function ChiefDashboard() {
     countryByEmail.set(key, p.country ?? null);
   }
 
-  // Foreign (USD) fees convert to INR at today's rate (fetched in wave 1) and
-  // fold into a single INR collections figure.
+  // Revenue is counted once per author: paid delegates contribute to collected
+  // revenue; other authors on submitted papers contribute to the estimate.
   const timelineTier: "early" | "regular" = isEarlyBird() ? "early" : "regular";
   let collectedInr = 0;
+  let collectedUsd = 0;
+  let probableInr = 0;
+  let probableUsd = 0;
   let memberCount = 0;
-  for (const [key, info] of paidPerPerson) {
+  for (const [key, info] of authorByEmail) {
     const member = memberByEmail.get(key) ?? false;
-    if (member) memberCount += 1;
+    if (member && info.paid) memberCount += 1;
     const fee = feeForTier(info.category, member, info.tier ?? timelineTier, countryByEmail.get(key) ?? null);
     if (!fee.known) continue;
-    collectedInr += fee.currency === "USD" ? usdToInr(fee.amount, usdInr) : fee.amount;
+    if (info.paid) {
+      if (fee.currency === "USD") collectedUsd += fee.amount;
+      else collectedInr += fee.amount;
+    } else if (authorsOnSubmittedPapers.has(key)) {
+      if (fee.currency === "USD") probableUsd += fee.amount;
+      else probableInr += fee.amount;
+    }
   }
-  const collections = collectedInr
+  const collectedTotalInr = collectedInr + usdToInr(collectedUsd, usdInr);
+  const probableTotalInr = probableInr + usdToInr(probableUsd, usdInr);
+  const collections = collectedTotalInr
     ? [
         {
           currency: "INR",
-          amount: collectedInr,
-          tax: collectedInr * GST_RATE,
-          total: collectedInr * (1 + GST_RATE),
+          amount: collectedTotalInr,
+          tax: collectedTotalInr * GST_RATE,
+          total: collectedTotalInr * (1 + GST_RATE),
         },
       ]
     : [];
@@ -269,11 +295,40 @@ export default async function ChiefDashboard() {
     p.roles.includes("editor")
   );
 
+  const abstractsAccepted = submissions.filter(
+    (s) => (s as any).stage !== "full_paper" && ["accepted", "abstract_accepted"].includes(s.status)
+  ).length;
+  const fullPapersReceived = submissions.filter((s) => (s as any).stage === "full_paper").length;
+  const fullPapersAccepted = submissions.filter(
+    (s) => (s as any).stage === "full_paper" && s.status === "accepted"
+  ).length;
+  const withEditor = submissions.filter(
+    (s) => Boolean((s as any).assigned_editor_id) && ["submitted", "abstract_accepted"].includes(s.status)
+  ).length;
+  const withReviewers = submissions.filter((s) => s.status === "under_review").length;
+  const withAuthors = submissions.filter((s) => s.status === "revisions_requested").length;
+  const rejected = submissions.filter((s) => s.status === "rejected").length;
+  const withdrawn = submissions.filter((s) => s.status === "withdrawn").length;
+
+  const moneyCard = (label: string, value: string, tone: "blue" | "green") => (
+    <div className={`rounded-xl border p-3 ${tone === "blue" ? "border-blue-200 bg-blue-50 dark:border-blue-900 dark:bg-blue-950/60" : "border-emerald-200 bg-emerald-50 dark:border-emerald-900 dark:bg-emerald-950/60"}`}>
+      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{label}</p>
+      <p className="mt-1 text-lg font-bold tabular-nums text-slate-900 dark:text-white">{value}</p>
+    </div>
+  );
+  const dashboardMetric = (label: string, value: number, href = "/chief/submissions") => (
+    <Link href={href} key={label} className="group rounded-xl border border-slate-200 bg-white p-3 shadow-sm transition hover:border-blue-300 hover:shadow dark:border-slate-700 dark:bg-slate-900 dark:hover:border-blue-700">
+      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">{label}</p>
+      <p className="mt-1 text-2xl font-bold tabular-nums text-slate-900 dark:text-white">{value}</p>
+      <span className="mt-1 block text-[10px] text-blue-700 group-hover:underline dark:text-blue-300">View papers →</span>
+    </Link>
+  );
+
   return (
     <>
       <PageHeader
-        title="Convener"
-        subtitle="Final decisions, track editors, and conference-wide progress."
+        title="Convener dashboard"
+        subtitle="See conference progress, identify what needs attention, and open the submissions behind every number."
         action={
           <a href="/api/reports/submissions" className="btn-secondary">
             Export submissions CSV
@@ -281,23 +336,67 @@ export default async function ChiefDashboard() {
         }
       />
 
-      <div className="grid grid-cols-2 lg:grid-cols-6 gap-4 mb-8">
-        <StatCard
-          label="Pending Track Editor assignment"
-          value={pendingAssignment}
-        />
-        <StatCard label="Submissions" value={totals.total_submissions ?? 0} />
-        {/* A paper sits at `submitted` from the moment a Track Editor takes it
-            until that editor assigns a reviewer — only the assignment trigger
-            moves it to `under_review`. Without this tile that gap is invisible:
-            such a paper counts in Submissions and in none of the tiles beside
-            it, so the one live manuscript in the conference reads as missing
-            and "Under review 0" reads as a broken counter. */}
-        <StatCard label="Awaiting reviewer" value={totals.submitted ?? 0} />
-        <StatCard label="Under review" value={totals.under_review ?? 0} />
-        <StatCard label="Accepted" value={totals.accepted ?? 0} />
-        <StatCard label="Rejected" value={totals.rejected ?? 0} />
-      </div>
+      <nav aria-label="Convenor dashboard" className="mb-5 flex gap-2 overflow-x-auto border-b border-slate-200 pb-2 text-xs dark:border-slate-700">
+        {[["Overview", "/chief"], ["Submissions", "/chief/submissions"], ["Authors", "/chief/authors"], ["Reviewers", "/chief/reviewers"], ["Track Editors", "/chief/track-editors"], ["Requests", "/chief/volunteers"], ["Analytics", "/chief/analytics"]].map(([label, href]) => (
+          <Link key={href} href={href} className={`shrink-0 rounded-lg px-3 py-2 ${href === "/chief" ? "bg-blue-100 font-semibold text-blue-800 dark:bg-blue-950 dark:text-blue-200" : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"}`}>{label}</Link>
+        ))}
+      </nav>
+
+      <section className="mb-6 rounded-2xl border border-blue-200 bg-gradient-to-br from-blue-50 to-indigo-50 p-4 dark:border-blue-900 dark:from-slate-950 dark:to-indigo-950/80 sm:p-5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-[0.15em] text-blue-700 dark:text-blue-300">GLOGIFT 2027 · Conference overview</p>
+            <h2 className="mt-1 text-lg font-bold text-slate-900 dark:text-white">Revenue overview</h2>
+          </div>
+          <Link href="/chief/submissions" className="btn-secondary text-xs">Manage submissions →</Link>
+        </div>
+        <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Probable revenue · unpaid authors on submitted papers</p>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          {moneyCard("INR", money("INR", probableInr), "blue")}
+          {moneyCard("International · USD", money("USD", probableUsd), "blue")}
+          {moneyCard("Total · INR equivalent", money("INR", probableTotalInr), "blue")}
+        </div>
+        <p className="mb-3 mt-1 text-[10px] text-slate-500 dark:text-slate-400">Estimate based on author categories and current fee tier; foreign fees converted at the configured USD/INR rate.</p>
+        <p className="mb-3 mt-4 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Collected revenue · recorded paid authors</p>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          {moneyCard("INR", money("INR", collectedInr), "green")}
+          {moneyCard("International · USD", money("USD", collectedUsd), "green")}
+          {moneyCard("Total · INR equivalent", money("INR", collectedTotalInr), "green")}
+        </div>
+      </section>
+
+      <section className="mb-6">
+        <div className="mb-3">
+          <h2 className="font-semibold text-slate-900 dark:text-white">Submission progress</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">Each figure counts submissions. Progress stages can overlap.</p>
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {dashboardMetric("All submissions", submissions.length)}
+          {dashboardMetric("Abstracts accepted", abstractsAccepted)}
+          {dashboardMetric("Full papers received", fullPapersReceived)}
+          {dashboardMetric("Full papers accepted", fullPapersAccepted)}
+        </div>
+      </section>
+
+      <section className="mb-6">
+        <h2 className="mb-3 font-semibold text-slate-900 dark:text-white">Work waiting for action</h2>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {dashboardMetric("No Track Editor", pendingAssignment)}
+          {dashboardMetric("Awaiting reviewer", Math.max(0, (totals.submitted ?? 0) - withEditor))}
+          {dashboardMetric("With the editor", withEditor)}
+          {dashboardMetric("With reviewers", withReviewers)}
+          {dashboardMetric("Review overdue", overdueBySubmission.size)}
+          {dashboardMetric("With authors", withAuthors)}
+        </div>
+      </section>
+
+      <section className="mb-6">
+        <h2 className="mb-3 font-semibold text-slate-900 dark:text-white">Other outcomes</h2>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {dashboardMetric("Rejected", rejected)}
+          {dashboardMetric("Withdrawn", withdrawn)}
+        </div>
+      </section>
 
       <OnlineRegistrations />
 

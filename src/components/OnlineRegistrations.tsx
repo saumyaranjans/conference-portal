@@ -28,19 +28,17 @@ export async function OnlineRegistrations() {
   const paid = rows.filter((r) => r.status === "paid");
   const pending = rows.filter((r) => r.status === "pending");
 
-  const totalBy = (registrations: any[], currency: "INR" | "USD") =>
-    registrations
+  const totalBy = (currency: "INR" | "USD") =>
+    paid
       .filter((r) => r.currency === currency)
       .reduce((sum, r) => sum + (r.total_amount ?? r.amount ?? 0), 0);
 
-  const probableInr = totalBy(pending, "INR");
-  const probableUsd = totalBy(pending, "USD");
-  const collectedInr = totalBy(paid, "INR");
-  const collectedUsd = totalBy(paid, "USD");
+  const inr = totalBy("INR");
+  const usd = totalBy("USD");
 
   return (
     <Section title="Online registrations">
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <StatCard
           label="Paid"
           value={paid.length}
@@ -52,23 +50,13 @@ export async function OnlineRegistrations() {
           hint="Registered but not yet paid"
         />
         <StatCard
-          label="Probable value (INR)"
-          value={probableInr ? formatMoney("INR", probableInr) : "—"}
-          hint="Pending registrations, including GST"
-        />
-        <StatCard
-          label="Probable value (USD)"
-          value={probableUsd ? formatMoney("USD", probableUsd) : "—"}
-          hint="Pending registrations, including GST"
-        />
-        <StatCard
-          label="Collected fee (INR)"
-          value={collectedInr ? formatMoney("INR", collectedInr) : "—"}
+          label="Collected (INR)"
+          value={inr ? formatMoney("INR", inr) : "—"}
           hint="Including GST"
         />
         <StatCard
-          label="Collected fee (USD)"
-          value={collectedUsd ? formatMoney("USD", collectedUsd) : "—"}
+          label="Collected (USD)"
+          value={usd ? formatMoney("USD", usd) : "—"}
           hint="Including GST"
         />
       </div>

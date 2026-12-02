@@ -5,6 +5,10 @@ import { revalidatePath } from "next/cache";
 import { requireProfile } from "@/lib/auth";
 import { createAdminClient, createClient } from "@/lib/supabase/server";
 import { computeRegistrationFee, GST_RATE } from "@/lib/registrationFees";
+import {
+  hasOneTimeUsdTestCheckout,
+  ONE_TIME_USD_TEST_PRICE,
+} from "@/lib/registrationTestCheckout";
 import { REFUND_POLICY_VERSION } from "@/lib/refundPolicy";
 import { paymentProvider, paymentsOpen } from "@/lib/payments";
 // Coupons are validated here but redeemed in the payment callback: a delegate
@@ -290,8 +294,16 @@ export async function submitRegistration(
   // it is editable from their profile, so honouring it would hand 20% off to
   // anyone who ticked a box. Staff verify the claim, verification mints the
   // coupon, and the coupon moves the price.
+  const oneTimeUsdTest = hasOneTimeUsdTestCheckout(profile.id);
   const rawCoupon = String(formData.get("coupon_code") ?? "").trim();
   let coupon: CouponRow | null = null;
+
+  if (oneTimeUsdTest && rawCoupon) {
+    return {
+      ok: false,
+      message: "Coupons cannot be used with the one-time $1 USD test checkout.",
+    };
+  }
 
   if (rawCoupon) {
     const check = await validateCoupon(rawCoupon, profile.id);
@@ -300,12 +312,17 @@ export async function submitRegistration(
   }
 
   // --- the money ---------------------------------------------------------
-  const fee = computeRegistrationFee(
+  const country = oneTimeUsdTest ? "United States" : profile.country ?? "";
+  const computedFee = computeRegistrationFee(
     profile.participant_category,
     !!coupon,
     undefined,
-    profile.country
+    country
   );
+  const fee =
+    oneTimeUsdTest && computedFee.known
+      ? { ...computedFee, ...ONE_TIME_USD_TEST_PRICE }
+      : computedFee;
   if (!fee.known) {
     return {
       ok: false,
@@ -313,6 +330,23 @@ export async function submitRegistration(
         "We could not work out your registration fee, because your profile has " +
         "no participant category. Please set it on your profile and try again.",
     };
+  }
+
+  if (oneTimeUsdTest) {
+    const { data: priorUsdTest } = await admin
+      .from("registrations")
+      .select("id")
+      .eq("profile_id", profile.id)
+      .eq("is_test", true)
+      .eq("currency", "USD")
+      .limit(1)
+      .maybeSingle();
+    if (priorUsdTest) {
+      return {
+        ok: false,
+        message: "The one-time $1 USD test checkout has already been created for this account.",
+      };
+    }
   }
 
   const { data: conference } = await admin
@@ -328,7 +362,7 @@ export async function submitRegistration(
       conference_id: (conference as any)?.id ?? null,
       submission_id: linkedSubmission,
       participant_category: profile.participant_category ?? "",
-      country: profile.country ?? "",
+      country,
       // "Member" on the registration record means "a verified coupon was
       // applied", not "claimed membership at sign-up".
       is_member: !!coupon,
@@ -339,11 +373,12 @@ export async function submitRegistration(
       base_amount: fee.base,
       discount_amount: fee.discount,
       amount: fee.amount,
-      tax_rate: GST_RATE,
+      tax_rate: oneTimeUsdTest ? 0 : GST_RATE,
       tax_amount: fee.tax,
       total_amount: fee.total,
       participation_mode: mode,
       status: "pending",
+      is_test: oneTimeUsdTest,
       refund_policy_accepted_at: new Date().toISOString(),
       refund_policy_version: REFUND_POLICY_VERSION,
     })
@@ -391,7 +426,7 @@ export async function submitRegistration(
         name: profile.full_name ?? "",
         email: profile.email ?? "",
         mobile: (profile as any).mobile ?? "",
-        country: profile.country ?? "",
+        country,
       },
       returnUrl: `${process.env.NEXT_PUBLIC_SITE_URL ?? ""}/api/payments/callback`,
     });

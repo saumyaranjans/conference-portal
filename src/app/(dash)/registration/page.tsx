@@ -22,6 +22,11 @@ import {
 } from "@/lib/registrationActions";
 import { REFUND_POLICY_CLAUSES, REFUND_POLICY_HEADING } from "@/lib/refundPolicy";
 import { participationModeLabel, pathwayLabel, trackLabel } from "@/lib/types";
+import { getUsdInrRate, usdToInr } from "@/lib/fx";
+import {
+  hasOneTimeUsdTestCheckout,
+  ONE_TIME_USD_TEST_PRICE,
+} from "@/lib/registrationTestCheckout";
 
 /** What came back from the gateway, translated for a human. */
 const PAYMENT_NOTICES: Record<
@@ -55,12 +60,19 @@ export default async function RegistrationPage({
   // verified sees the full fee, which is what they will actually be charged.
   const myCoupon = await myActiveCoupon(profile.id);
 
-  const fee = computeRegistrationFee(
+  const oneTimeUsdTest = hasOneTimeUsdTestCheckout(profile.id);
+  const feeCountry = oneTimeUsdTest ? "United States" : profile.country;
+  const computedFee = computeRegistrationFee(
     profile.participant_category,
     !!myCoupon,
     undefined,
-    profile.country
+    feeCountry
   );
+  const fee =
+    oneTimeUsdTest && computedFee.known
+      ? { ...computedFee, ...ONE_TIME_USD_TEST_PRICE }
+      : computedFee;
+  const usdInr = fee.currency === "USD" ? await getUsdInrRate() : null;
   const papers = await myPresentableSubmissions(profile.id);
   const existing = await myRegistration(profile.id);
   const open = await paymentsOpen();
@@ -96,6 +108,12 @@ export default async function RegistrationPage({
         title="Conference Registration"
         subtitle="GLOGIFT 2027 · 25–27 February 2027 · IIM Sambalpur"
       />
+
+      {oneTimeUsdTest && (
+        <div className="mb-6 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          This is a one-time test checkout. Continuing will make a real $1.00 USD charge, recorded as a test registration. It is separate from any older pending INR test order.
+        </div>
+      )}
 
       {notice && (
         <div
@@ -235,6 +253,14 @@ export default async function RegistrationPage({
                     <dt>Payable at checkout</dt>
                     <dd>{formatMoney(fee.currency, fee.total)}</dd>
                   </div>
+                  {fee.currency === "USD" && usdInr && (
+                    <p className="pt-1 text-xs text-slate-500">
+                      The gateway will be asked to charge {formatMoney("USD", fee.total)}. That is approximately{" "}
+                      {formatMoney("INR", usdToInr(fee.total, usdInr.rate))} at ₹
+                      {usdInr.rate.toFixed(2)} per US dollar; your card issuer may
+                      apply its own exchange rate or fees.
+                    </p>
+                  )}
                 </dl>
 
                 {isEarlyBird() && (

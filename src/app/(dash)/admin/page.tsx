@@ -10,23 +10,30 @@ import {
 } from "@/components/ui/Primitives";
 import { SubmissionAnalytics } from "@/components/SubmissionAnalytics";
 import { OnlineRegistrations } from "@/components/OnlineRegistrations";
+import { EditorialOfficeOverview } from "@/components/EditorialOfficeOverview";
 import type { Profile } from "@/lib/types";
+
+async function allRows(query: () => any): Promise<any[]> {
+  const rows: any[] = [];
+  for (let start = 0; ; start += 500) {
+    const { data, error } = await query().order("id").range(start, start + 499);
+    if (error) throw new Error("Editorial dashboard data is unavailable. Please refresh.");
+    rows.push(...(data ?? []));
+    if ((data?.length ?? 0) < 500) return rows;
+  }
+}
 
 export default async function AdminDashboard() {
   await requireRole("admin");
   const supabase = await createClient();
   const admin = createAdminClient();
 
-  const [{ data: confStats }, { data: profiles }, { data: subs }, { data: audit }] =
+  const [{ data: confStats }, { data: profiles }, subs, overdueRows, { data: audit }] =
     await Promise.all([
       supabase.from("conference_stats").select("*"),
       supabase.from("profiles").select("*"),
-      supabase
-        .from("submissions")
-        .select(
-          "stage, status, submission_type, participation_mode, tracks(name, code)"
-        )
-        .neq("status", "draft"),
+      allRows(() => supabase.from("submissions").select("id,paper_id,title,stage,status,is_test,submission_type,participation_mode,author_id,assigned_editor_id,editor_accepted_at,full_paper_submitted_at,similarity_index,ai_percentage,tracks(name,code)").eq("is_test", false).neq("status", "draft")),
+      allRows(() => supabase.from("assignments").select("id,submission_id").lt("due_date", new Date().toISOString()).neq("status", "submitted")),
       admin
         .from("audit_log")
         .select("*, profiles(full_name, email)")
@@ -55,6 +62,11 @@ export default async function AdminDashboard() {
             </a>
           </div>
         }
+      />
+
+      <EditorialOfficeOverview
+        rows={subs as any[]}
+        overdueIds={[...new Set((overdueRows as any[]).map((r) => r.submission_id))] as string[]}
       />
 
       <OnlineRegistrations />
